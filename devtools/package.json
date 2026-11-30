@@ -1,0 +1,14 @@
+{
+  "name": "cafs-devtools",
+  "private": true,
+  "type": "module",
+  "description": "Local-only read-only operations dashboard. Never deployed.",
+  "scripts": {
+    "dev": "node src/server.js"
+  },
+  "dependencies": {
+    "ethers": "6.13.5",
+    "express": "4.21.2",
+    "pg": "8.13.1"
+  }
+}

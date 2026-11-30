@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAFS Ops</title>
+<style>
+  :root {
+    --bg:#0f1210; --panel:#171b19; --line:#262b28; --text:#e8ece9;
+    --muted:#8d9691; --ok:#43b581; --warn:#d99b32; --bad:#e05a4f; --brand:#5fb878;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { display:flex; align-items:baseline; gap:16px; flex-wrap:wrap;
+           padding:16px 20px; border-bottom:1px solid var(--line); }
+  h1 { font-size:16px; margin:0; letter-spacing:.3px; }
+  .meta { color:var(--muted); font-size:12px; font-family:ui-monospace,monospace; }
+  main { padding:20px; display:grid; gap:20px; max-width:1500px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.8px; color:var(--muted);
+       margin:0; padding:12px 16px; border-bottom:1px solid var(--line); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; font-weight:600; color:var(--muted); font-size:11px;
+       text-transform:uppercase; letter-spacing:.5px; padding:8px 16px; }
+  td { padding:8px 16px; border-top:1px solid var(--line); vertical-align:top; }
+  tr:hover td { background:#1d221f; }
+  code, .mono { font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+  .ok   { background:rgba(67,181,129,.16); color:var(--ok); }
+  .warn { background:rgba(217,155,50,.16); color:var(--warn); }
+  .bad  { background:rgba(224,90,79,.16); color:var(--bad); }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:1px; background:var(--line); }
+  .card { background:var(--panel); padding:14px 16px; }
+  .card .n { font-size:22px; font-weight:600; }
+  .card .l { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.5px; }
+  .alert { padding:11px 16px; border-top:1px solid var(--line); display:flex; gap:10px; align-items:baseline; }
+  .alert:first-of-type { border-top:none; }
+  .alert .d { color:var(--muted); font-size:12px; }
+  .empty { padding:16px; color:var(--muted); }
+  button { background:#232825; color:var(--text); border:1px solid var(--line);
+           padding:5px 12px; border-radius:7px; cursor:pointer; font-size:12px; }
+  button:hover { border-color:var(--brand); }
+  @media (max-width:640px) { td,th { padding:8px 10px; } main { padding:12px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>CAFS Ops</h1>
+  <span class="meta" id="cfg"></span>
+  <span style="flex:1"></span>
+  <span class="meta" id="stamp">loading…</span>
+  <button onclick="load(true)">Refresh</button>
+</header>
+<main>
+  <section><h2>Alerts</h2><div id="alerts" class="empty">…</div></section>
+  <section><h2>Totals</h2><div id="totals" class="cards"></div></section>
+  <section><h2>Throughput</h2><div id="flow" class="cards"></div></section>
+  <section><h2>Chain</h2><div id="chain" class="cards"></div></section>
+  <section><h2>Batches behind the chain</h2><div id="batches" class="empty">…</div></section>
+  <section><h2>Operator roles on this RoleManager</h2><div id="roles" class="empty">…</div></section>
+  <section><h2>Batches registered in the last 7 days</h2><div id="recent" class="empty">…</div></section>
+  <section><h2>Who recorded what, last 7 days</h2><div id="ops" class="empty">…</div></section>
+  <section><h2>By hub, last 7 days</h2><div id="hubs" class="empty">…</div></section>
+  <section><h2>Activity, last 7 days</h2><div id="activity" class="empty">…</div></section>
+  <section><h2>Payments pending over 2 hours</h2><div id="pay" class="empty">…</div></section>
+</main>
+<script>
+const esc = s => String(s ?? '').replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+const pill = (good, t) => `<span class="pill ${good ? 'ok' : 'bad'}">${esc(t)}</span>`;
+const short = a => a ? a.slice(0, 6) + '…' + a.slice(-4) : '—';
+const ago = t => {
+  if (!t) return '—';
+  const m = Math.round((Date.now() - new Date(t)) / 60000);
+  if (m < 60) return m + 'm';
+  if (m < 1440) return Math.round(m / 60) + 'h';
+  return Math.round(m / 1440) + 'd';
+};
+const table = (cols, rows, cell) => rows.length
+  ? `<table><thead><tr>${cols.map(c => `<th>${c}</th>`).join('')}</tr></thead>
+     <tbody>${rows.map(r => `<tr>${cell(r).map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+  : '<div class="empty">Nothing here. Good.</div>';
+
+function fail(title, detail) {
+  document.getElementById('stamp').textContent = 'error';
+  document.getElementById('alerts').outerHTML =
+    `<div id="alerts"><div class="alert">${pill(false, 'error')} <span>${esc(title)}` +
+    `<div class="d mono">${esc(detail)}</div>` +
+    `<div class="d">Check the terminal running <code>pnpm dev</code> . It prints the cause.</div>` +
+    `</span></div></div>`;
+}
+
+async function load(fresh) {
+  document.getElementById('stamp').textContent = 'refreshing…';
+  let d;
+  try {
+    d = await (await fetch('/api/report' + (fresh ? '?fresh=1' : ''))).json();
+  } catch (e) {
+    return fail('Cannot reach the dashboard server', e.message);
+  }
+  if (d.error) return fail('The report could not be built', d.error);
+
+  document.getElementById('cfg').textContent =
+    `chain ${d.config.chainId} · registry ${short(d.config.registry)} · roles ${short(d.config.roleManager)}`;
+  document.getElementById('stamp').textContent = new Date(d.generatedAt).toLocaleTimeString();
+
+  document.getElementById('alerts').outerHTML = d.alerts.length
+    ? `<div id="alerts">${d.alerts.map(a =>
+        `<div class="alert">${pill(false, a.level)} <span>${esc(a.text)}${
+          a.detail ? `<div class="d mono">${esc(a.detail)}</div>` : ''}</span></div>`).join('')}</div>`
+    : '<div id="alerts" class="empty">No alerts.</div>';
+
+  const stage = Object.fromEntries(d.totals.byStage.map(r => [r.stage, r.n]));
+  const chainC = Object.fromEntries(d.totals.byChain.map(r => [r.chainStatus, r.n]));
+  document.getElementById('totals').innerHTML =
+    Object.entries({ ...stage, 'new 24h': d.totals.last24h, confirmed: chainC.CONFIRMED || 0,
+                     'not confirmed': (chainC.PENDING || 0) + (chainC.FAILED || 0) })
+      .map(([l, n]) => `<div class="card"><div class="n">${n}</div><div class="l">${esc(l)}</div></div>`).join('');
+
+  const c = d.chain, cards = [];
+  cards.push(`<div class="card"><div class="n">${pill(c.rpc?.ok, c.rpc?.ok ? 'up' : 'down')}</div><div class="l">rpc · block ${c.block ?? '—'}</div></div>`);
+  if (c.paused) cards.push(`<div class="card"><div class="n">${pill(c.paused.ok, c.paused.value ? 'PAUSED' : 'live')}</div><div class="l">registry</div></div>`);
+  if (c.trustsForwarder) cards.push(`<div class="card"><div class="n">${pill(c.trustsForwarder.ok, c.trustsForwarder.value ? 'trusted' : 'NOT TRUSTED')}</div><div class="l">forwarder</div></div>`);
+  if (c.relayer) {
+    cards.push(`<div class="card"><div class="n" style="color:${c.relayer.ok ? 'var(--ok)' : 'var(--bad)'}">${c.relayer.eth.toFixed(5)}</div><div class="l">relayer eth</div></div>`);
+    cards.push(`<div class="card"><div class="n">${pill(c.relayer.stuck === 0, c.relayer.stuck || 0)}</div><div class="l">stuck tx</div></div>`);
+  }
+  document.getElementById('chain').innerHTML = cards.join('');
+
+  document.getElementById('batches').outerHTML = '<div id="batches">' + table(
+    ['Batch', 'Product', 'DB stage', 'Chain', 'Next write', 'Weight sent', 'Why it fails', 'Operator', 'Age'],
+    d.batches,
+    b => [`<code>${esc(b.batchId)}</code>`, esc(b.product), esc(b.stage),
+          `${esc(b.chainStateName)}${b.behindBy ? ` <span class="pill warn">-${b.behindBy}</span>` : ''}`,
+          esc(b.nextStep || '—'),
+          b.weight
+            ? `<span class="mono"${b.weight.sent === 0 ? ' style="color:var(--bad)"' : ''}>${b.weight.raw} kg &rarr; ${b.weight.sent}${esc(b.weight.unit || '')}</span>`
+            : '—',
+          b.ok ? pill(true, 'transient') : `<span class="mono" style="color:var(--bad)">${esc(b.reason)}</span>`,
+          esc(b.operator), ago(b.createdAt)]) + '</div>';
+
+  document.getElementById('roles').outerHTML = '<div id="roles">' + table(
+    ['Name', 'Role', 'Hub', 'Wallet', 'Field officer', 'Dryer operator', 'Logistics'],
+    d.roles,
+    r => [esc(r.name), esc(r.role), esc(r.location || '—'), `<code>${short(r.address)}</code>`,
+          ...['FIELD_OFFICER', 'DRYER_OPERATOR', 'LOGISTICS'].map(k =>
+            pill(r.roles[k] === true, r.roles[k] === true ? 'yes' : 'NO'))]) + '</div>';
+
+  const kg = n => (Number(n) || 0).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' kg';
+  const f = d.flow || {};
+  document.getElementById('flow').innerHTML = [
+    ['registered, 24h', f.registered24h ?? 0],
+    ['registered, 7d', f.registered7d ?? 0],
+    ['registered, 30d', f.registered30d ?? 0],
+    ['dried, 24h', f.dried24h ?? 0],
+    ['dried, 7d', f.dried7d ?? 0],
+    ['fresh in, 7d', kg(f.freshKg7d)],
+    ['dried out, 7d', kg(f.driedKg7d)],
+  ].map(([l, n]) => `<div class="card"><div class="n">${esc(n)}</div><div class="l">${esc(l)}</div></div>`).join('');
+
+  const hrs = t => (Date.now() - new Date(t)) / 3600000;
+  document.getElementById('recent').outerHTML = '<div id="recent">' + table(
+    ['Batch', 'Product', 'Stage', 'Hub', 'Operator', 'Fresh', 'Dried', 'Payment', 'Chain', 'Registered'],
+    d.recent || [],
+    b => [
+      `<code>${esc(b.batchId)}</code>${hrs(b.createdAt) <= 24 ? ' <span class="pill ok">24h</span>' : ''}`,
+      esc(b.product), esc(b.stage), esc(b.location), esc(b.operator),
+      kg(b.freshWeight), b.finalWeight == null ? '—' : kg(b.finalWeight),
+      b.paymentStatus ? pill(b.paymentStatus === 'PAID', b.paymentStatus) : '—',
+      pill(b.chainStatus === 'CONFIRMED', b.chainStatus),
+      ago(b.createdAt)]) + '</div>';
+
+  document.getElementById('ops').outerHTML = '<div id="ops">' + table(
+    ['Operator', 'Hub', 'Batches', 'Fresh in', 'Dried out', 'Off chain'],
+    d.operators || [],
+    o => [esc(o.operator), esc(o.location || '—'), o.batches,
+          kg(o.freshKg), kg(o.driedKg),
+          o.offChain ? `<span class="pill bad">${o.offChain}</span>` : '0']) + '</div>';
+
+  document.getElementById('hubs').outerHTML = '<div id="hubs">' + table(
+    ['Hub', 'Batches', 'Operators', 'Fresh in', 'Dried out', 'Yield'],
+    d.hubs || [],
+    x => [esc(x.hub), x.batches, x.operators, kg(x.freshKg), kg(x.driedKg),
+          Number(x.freshKg) ? (Number(x.driedKg) / Number(x.freshKg) * 100).toFixed(0) + '%' : '—']) + '</div>';
+
+  document.getElementById('activity').outerHTML = '<div id="activity">' + table(
+    ['When', 'Batch', 'Product', 'What', 'By', 'Hub', 'Note'],
+    d.activity || [],
+    a => [ago(a.createdAt) + ' ago', `<code>${esc(a.batchId)}</code>`, esc(a.product),
+          esc(a.title), esc(a.actor), esc(a.location),
+          a.note ? `<span class="d">${esc(a.note)}</span>` : '—']) + '</div>';
+
+  document.getElementById('pay').outerHTML = '<div id="pay">' + table(
+    ['Batch', 'Amount', 'Provider', 'Reference', 'Hub', 'Waiting'],
+    d.payments,
+    p => [`<code>${esc(p.batchId)}</code>`, '₦' + (p.amount / 100).toLocaleString(),
+          esc(p.provider), `<code>${esc(p.reference)}</code>`, esc(p.location), ago(p.createdAt)]) + '</div>';
+}
+load();
+setInterval(() => load(), 30000);
+</script>
+</body>
+</html>
