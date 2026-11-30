@@ -64,12 +64,29 @@ export const locationIdParam = z.object({
  */
 export const updateSettingsSchema = z.object({ feesEnabled: z.boolean() });
 
+/**
+ * Weights reach the registry as whole grams, so anything below half a gram
+ * rounds to zero and the contract rejects it.
+ *
+ * That is the floor for a batch registered in grams. One registered before
+ * that change holds kilograms on chain and keeps them, so its floor is half a
+ * kilogram and this check does not reach it. The record still saves; the relay
+ * logs the batch when its weight rounds away, and the dashboard lists it.
+ */
+const weightKg = z
+  .number()
+  .positive()
+  .max(1_000_000)
+  .refine((kg) => Math.round(kg * 1000) >= 1, {
+    message: 'Weight is too small to record. Enter at least 0.001 kg (1 gram).',
+  });
+
 export const createBatchSchema = z.object({
   category: z.string().trim().min(2).max(80),
   product: z.string().trim().min(2).max(120),
   sourceType: z.enum(['Farm', 'Market']),
   source: z.string().min(2).max(160),
-  freshWeight: z.number().positive().max(1_000_000),
+  freshWeight: weightKg,
   location: z.string().min(2).max(120),
 });
 
@@ -98,11 +115,16 @@ export const advanceBatchSchema = z.object({
   dryingStart: notInThePast.optional(),
   dryingEnd: notInThePast.optional(),
   dryingMethod: z.string().trim().max(120).optional(),
-  finalWeight: z.number().positive().max(1_000_000).optional(),
+  finalWeight: weightKg.optional(),
   moisture: z.number().min(0).max(100).optional(),
   quality: z.string().max(300).optional(),
   destination: z.string().max(200).optional(),
   notes: z.string().max(500).optional(),
+  /**
+   * Set when the operator has seen the unusual-weight warning and chosen to
+   * record the weight anyway. Only suppresses that one warning.
+   */
+  confirmWeight: z.boolean().optional(),
 });
 
 /** Drying fee, entered by the operator in whole naira. */

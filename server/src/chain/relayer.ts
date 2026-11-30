@@ -35,7 +35,11 @@ export async function grantOperatorRoles(address: string): Promise<string[]> {
   return hashes;
 }
 
-async function relay(index: number, data: string): Promise<RelayResult> {
+async function relay(
+  index: number,
+  data: string,
+  context: Record<string, unknown>
+): Promise<RelayResult> {
   if (!chainEnabled() || !env.FORWARDER_ADDRESS) return SKIPPED;
   try {
     const signer = deriveSigner(index); // re-derive operator key to sign, then discard
@@ -67,7 +71,9 @@ async function relay(index: number, data: string): Promise<RelayResult> {
     return { txHash: tx.hash, status: receipt?.status === 1 ? 'CONFIRMED' : 'FAILED' };
   } catch (err) {
     const reason = (err as { shortMessage?: string }).shortMessage ?? (err as Error).message;
-    logger.warn({ reason }, 'meta-tx relay refused');
+    // Without the batch and step, a refusal that survives a retry leaves no
+    // trace of which write failed or why.
+    logger.warn({ ...context, reason }, 'meta-tx relay refused');
     return { txHash: null, status: 'FAILED' };
   }
 }
@@ -99,11 +105,54 @@ export async function awaitNonceAdvance(index: number, previous: bigint): Promis
 export async function chainStateOf(batchId: string): Promise<number | null> {
   if (!chainEnabled()) return null;
   const registry = batchRegistry();
+  // Both reads are left to throw. Swallowing the state read would return null,
+  // which the caller reads as "not registered", and it would then try to
+  // register a batch that already exists.
   const [exists, state] = await Promise.all([
     registry.isBatchExists(batchId) as Promise<boolean>,
-    (registry.getBatchState(batchId) as Promise<bigint>).catch(() => null),
+    registry.getBatchState(batchId) as Promise<bigint>,
   ]);
-  return exists && state !== null ? Number(state) : null;
+  return exists ? Number(state) : null;
+}
+
+/**
+ * Weights are written to the registry in GRAMS.
+ *
+ * The field is a uint256 with no fractional part. Kilograms were used at first,
+ * which silently destroyed anything under half a kilo: a 1.1 kg batch drying to
+ * 0.1 kg rounded to 0, and the registry rejects a zero weight. Grams give three
+ * more decimal places than anyone weighs to.
+ */
+export const GRAMS_PER_KG = 1000;
+export const toGrams = (kg: number): bigint => BigInt(Math.round(kg * GRAMS_PER_KG));
+
+/**
+ * Which unit a batch already on chain was written in.
+ *
+ * Batches registered before the switch hold kilograms, and the registry refuses
+ * any later weight above the one it stored. Sending grams for those would read
+ * as a thousand-fold increase and be rejected, so each batch keeps the unit it
+ * was registered with. New batches are always grams.
+ */
+export async function weightScaleFor(
+  batchId: string,
+  dbFreshWeightKg: number
+): Promise<number | null> {
+  try {
+    const b = (await batchRegistry().getBatch(batchId)) as { freshWeight: bigint };
+    const stored = Number(b.freshWeight);
+    if (stored === Math.round(dbFreshWeightKg * GRAMS_PER_KG)) return GRAMS_PER_KG;
+    if (stored === Math.round(dbFreshWeightKg)) return 1;
+    // Neither matches: trust the magnitude rather than guess wrong.
+    return stored > dbFreshWeightKg * 10 ? GRAMS_PER_KG : 1;
+  } catch (err) {
+    // null, never a default. Every batch already on chain holds kilograms, so
+    // defaulting to grams would send a thousand-fold weight, the registry
+    // would reject it as an increase, and three attempts would be spent
+    // marking a healthy batch failed. Not writing is the safe outcome.
+    logger.warn({ batchId, err }, 'Could not read the stored weight; skipping this relay');
+    return null;
+  }
 }
 
 export function relayRegister(
@@ -116,10 +165,10 @@ export function relayRegister(
   const data = batchRegistry().interface.encodeFunctionData('registerBatch', [
     batchId,
     facilityId,
-    BigInt(Math.round(freshWeight)),
+    toGrams(freshWeight),
     metadataHash,
   ]);
-  return relay(index, data);
+  return relay(index, data, { batchId, step: 'registerBatch' });
 }
 
 export function relayDrying(
@@ -128,16 +177,36 @@ export function relayDrying(
   facilityId: string,
   state: 1 | 2,
   currentWeight: number,
-  metadataHash: string
+  metadataHash: string,
+  /** 1000 for a batch registered in grams, 1 for a legacy kilogram one. */
+  scale: number = GRAMS_PER_KG
 ): Promise<RelayResult> {
+  const weight = BigInt(Math.round(currentWeight * scale));
+  if (weight === 0n) {
+    // Only reachable for a batch registered in kilograms before the switch to
+    // grams. The registry refuses a zero weight and no retry changes that, so
+    // this fails without being sent: three attempts and their waits would buy
+    // nothing but delay on the operator's request.
+    logger.warn(
+      { batchId, currentWeight, unit: scale === GRAMS_PER_KG ? 'g' : 'kg' },
+      'Weight rounds to zero in the unit this batch was registered with; the registry will refuse it'
+    );
+    return Promise.resolve({ txHash: null, status: 'FAILED' as const });
+  }
   const data = batchRegistry().interface.encodeFunctionData('updateDryingSession', [
     batchId,
     facilityId,
     state,
-    BigInt(Math.round(currentWeight)),
+    weight,
     metadataHash,
   ]);
-  return relay(index, data);
+  return relay(index, data, {
+    batchId,
+    step: 'updateDryingSession',
+    state,
+    weight: weight.toString(),
+    unit: scale === GRAMS_PER_KG ? 'g' : 'kg',
+  });
 }
 
 export function relayLogistics(
@@ -153,7 +222,7 @@ export function relayLogistics(
     state,
     metadataHash,
   ]);
-  return relay(index, data);
+  return relay(index, data, { batchId, step: 'updateLogistics', state });
 }
 
 export async function verifyOnChain(batchId: string, metadataHash: string): Promise<boolean> {

@@ -15,6 +15,20 @@ export const BATCH_REGISTRY_ABI = [
   'function isBatchExists(string batchId) view returns (bool)',
   'function verifyMetadata(string batchId, string metadataHash) view returns (bool)',
   'function getBatchState(string batchId) view returns (uint8)',
+  'function getBatch(string batchId) view returns (tuple(string batchId,address creator,uint256 createdAt,uint256 updatedAt,string metadataHash,uint8 state,string currentFacilityId,uint256 freshWeight,uint256 currentWeight))',
+  // Custom errors carry no text, so ethers reports "unknown custom error"
+  // unless the interface can match the 4-byte selector.
+  'error Unauthorized()',
+  'error BatchExists()',
+  'error BatchMissing()',
+  'error InvalidState()',
+  'error InvalidTransition(uint8 from, uint8 to)',
+  'error EmptyBatchId()',
+  'error EmptyMetadata()',
+  'error InvalidWeight()',
+  'error WeightIncreased(uint256 freshWeight, uint256 currentWeight)',
+  'error ZeroAddress()',
+  'error EnforcedPause()',
 ] as const;
 
 // OpenZeppelin v5 ERC2771Forwarder
@@ -22,6 +36,13 @@ export const FORWARDER_ABI = [
   'function nonces(address owner) view returns (uint256)',
   'function execute((address from,address to,uint256 value,uint256 gas,uint48 deadline,bytes data,bytes signature) request) payable',
   'function verify((address from,address to,uint256 value,uint256 gas,uint48 deadline,bytes data,bytes signature) request) view returns (bool)',
+  // The forwarder's own refusals. FailedInnerCall means the registry reverted
+  // and the forwarder discarded its reason — diagnoseChain.ts recovers it.
+  'error ERC2771ForwarderInvalidSigner(address signer, address from)',
+  'error ERC2771ForwarderExpiredRequest(uint48 deadline)',
+  'error ERC2771UntrustfulTarget(address target, address forwarder)',
+  'error ERC2771ForwarderMismatchedValue(uint256 requestedValue, uint256 msgValue)',
+  'error FailedInnerCall()',
 ] as const;
 
 // EIP-712 types for the OZ v5 ForwardRequest (nonce is part of the signed struct).

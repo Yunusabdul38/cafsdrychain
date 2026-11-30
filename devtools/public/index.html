@@ -68,6 +68,7 @@
 <script>
 const esc = s => String(s ?? '').replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
 const pill = (good, t) => `<span class="pill ${good ? 'ok' : 'bad'}">${esc(t)}</span>`;
+const levelPill = l => `<span class="pill ${l === 'warn' ? 'warn' : 'bad'}">${esc(l)}</span>`;
 const short = a => a ? a.slice(0, 6) + '…' + a.slice(-4) : '—';
 const ago = t => {
   if (!t) return '—';
@@ -106,7 +107,7 @@ async function load(fresh) {
 
   document.getElementById('alerts').outerHTML = d.alerts.length
     ? `<div id="alerts">${d.alerts.map(a =>
-        `<div class="alert">${pill(false, a.level)} <span>${esc(a.text)}${
+        `<div class="alert">${levelPill(a.level)} <span>${esc(a.text)}${
           a.detail ? `<div class="d mono">${esc(a.detail)}</div>` : ''}</span></div>`).join('')}</div>`
     : '<div id="alerts" class="empty">No alerts.</div>';
 
@@ -143,8 +144,12 @@ async function load(fresh) {
     ['Name', 'Role', 'Hub', 'Wallet', 'Field officer', 'Dryer operator', 'Logistics'],
     d.roles,
     r => [esc(r.name), esc(r.role), esc(r.location || '—'), `<code>${short(r.address)}</code>`,
+          // null means the node did not answer. Painting that red says the
+          // operator lost a role, which is a different and alarming claim.
           ...['FIELD_OFFICER', 'DRYER_OPERATOR', 'LOGISTICS'].map(k =>
-            pill(r.roles[k] === true, r.roles[k] === true ? 'yes' : 'NO'))]) + '</div>';
+            r.roles[k] === true ? pill(true, 'yes')
+            : r.roles[k] === false ? `<span class="pill ${r.needsRoles ? 'bad' : 'warn'}">NO</span>`
+            : '<span class="pill warn">?</span>')]) + '</div>';
 
   const kg = n => (Number(n) || 0).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' kg';
   const f = d.flow || {};

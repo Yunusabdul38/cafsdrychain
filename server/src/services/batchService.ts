@@ -3,10 +3,13 @@ import crypto from 'node:crypto';
 import { prisma } from '../lib/prisma.js';
 import { metadataHash } from '../lib/hash.js';
 import { AppError } from '../middleware/error.js';
+import { impossibleDriedWeight } from '../lib/drying.js';
 import {
   relayRegister,
   relayDrying,
   relayLogistics,
+  weightScaleFor,
+  GRAMS_PER_KG,
   chainStateOf,
   forwarderNonce,
   awaitNonceAdvance,
@@ -207,6 +210,40 @@ export async function advanceBatch(
       `Final weight cannot exceed the fresh weight of ${batch.freshWeight} kg`
     );
   }
+  // The other end of the same rule. Only water leaves, so a batch cannot weigh
+  // less than the solid matter it came in with — a floor set by the crop, not
+  // by how well it dried.
+  //
+  // A warning rather than a refusal: the floor comes from typical dry-matter
+  // figures, and a real batch can sit outside them for reasons the table does
+  // not know about. The operator is asked to look again, and may record it
+  // anyway on a second submit. What they cannot do is record it without
+  // noticing, which is how the seven stranded batches happened.
+  let weightOverride: string | null = null;
+  if (input.finalWeight !== undefined) {
+    const unusual = impossibleDriedWeight(batch.product, batch.freshWeight, input.finalWeight);
+    if (unusual && !input.confirmWeight) {
+      throw new AppError(400, unusual, 'UNUSUAL_WEIGHT');
+    }
+    if (unusual) {
+      // The batch timeline is public, so the note says only that the operator
+      // checked. Publishing the reasoning would put "this weight is impossible"
+      // on a buyer's certificate, which reads as a defect rather than as the
+      // diligence it records. The detail goes to the log instead, where it is
+      // available to whoever is investigating and to nobody else.
+      logger.warn(
+        {
+          batchId,
+          product: batch.product,
+          freshWeight: batch.freshWeight,
+          finalWeight: input.finalWeight,
+          reason: unusual,
+        },
+        'Operator confirmed a dried weight outside the expected range'
+      );
+      weightOverride = 'Final weight confirmed by operator';
+    }
+  }
 
   // Recorded times describe what has happened, so none may lie in the future —
   // or a completion time ahead of the clock would satisfy the hour unearned.
@@ -259,6 +296,12 @@ export async function advanceBatch(
   const merged = { ...batch, ...data, stage: target };
   const hash = hashBatch(merged as Record<string, unknown>);
   data.metadataHash = hash;
+  // The chain is behind from this moment until the new stage is written, so
+  // the batch stops being CONFIRMED here rather than when a relay reports a
+  // failure. Without this, a reconcile that throws before its first write left
+  // the status of the previous stage in place, and the sweeper, which looks
+  // for anything not CONFIRMED, never saw the batch again.
+  if (chainEnabled()) data.chainStatus = 'PENDING';
 
   await prisma.batch.update({
     where: { id: batch.id },
@@ -269,7 +312,7 @@ export async function advanceBatch(
           stage: target,
           title: EVENT_TITLE[target],
           actor: actor.name,
-          note: input.notes?.trim() || null,
+          note: [input.notes?.trim() || null, weightOverride].filter(Boolean).join('. ') || null,
           metadataHash: hash,
         },
       },
@@ -286,7 +329,7 @@ export async function advanceBatch(
   // an operator's work to a passing RPC error would be the worse outcome.
   if (batch.operator.wallet) {
     await reconcileBatchChain(batchId).catch((err) =>
-      logger.error({ err, batchId }, 'Chain write failed — record saved, chain behind')
+      logger.error({ err, batchId }, 'Chain write failed. Record saved, chain behind')
     );
   }
 
@@ -344,10 +387,48 @@ export async function reconcileBatchChain(batchId: string) {
 
   const target = CHAIN_STATE[batch.stage];
   const [state, startNonce] = await Promise.all([chainStateOf(batchId), forwarderNonce(index)]);
+  // A batch keeps whatever weight unit it was registered with; only ones that
+  // reach the chain for the first time here are written in grams.
+  //
+  // Held lazily, because the retry path re-reads the chain: a stale node can
+  // report a registered batch as missing, and once the next read corrects that
+  // the unit has to be read again. Carrying the first answer forward would
+  // send grams to a batch holding kilograms.
+  let scale: number | null = state === null ? GRAMS_PER_KG : null;
+  const scaleFor = async (): Promise<number> => {
+    if (scale !== null) return scale;
+    const detected = await weightScaleFor(batchId, batch.freshWeight);
+    if (detected === null) {
+      throw new AppError(
+        502,
+        'Could not read this batch from the registry. The record is saved and will be retried.'
+      );
+    }
+    scale = detected;
+    return scale;
+  };
   let current = state ?? -1;
   let nonce = startNonce;
   let attempts = 0;
   const replayed: string[] = [];
+
+  /**
+   * The unit for the drying-completed write, refusing early when the weight
+   * rounds to nothing in it. Retrying cannot change arithmetic, so spinning
+   * through the attempts and their waits would only delay the answer.
+   */
+  const assertWritableWeight = async (): Promise<number> => {
+    const s = await scaleFor();
+    const kg = batch.finalWeight ?? batch.freshWeight;
+    if (Math.round(kg * s) === 0) {
+      throw new AppError(
+        422,
+        `A dried weight of ${kg} kg is below what this batch can record on chain, ` +
+          'because it was registered in whole kilograms.'
+      );
+    }
+    return s;
+  };
 
   // One stage at a time; the registry enforces the same order.
   //
@@ -360,9 +441,12 @@ export async function reconcileBatchChain(batchId: string) {
       current === -1
         ? await relayRegister(index, batchId, batch.location, batch.freshWeight, hash)
         : current === 0
-          ? await relayDrying(index, batchId, batch.location, 1, batch.freshWeight, hash)
+          ? await relayDrying(index, batchId, batch.location, 1, batch.freshWeight, hash, await scaleFor())
           : current === 1
-            ? await relayDrying(index, batchId, batch.location, 2, batch.finalWeight ?? batch.freshWeight, hash)
+            ? await relayDrying(
+                index, batchId, batch.location, 2,
+                batch.finalWeight ?? batch.freshWeight, hash, await assertWritableWeight()
+              )
             : await relayLogistics(index, batchId, batch.location, 3, hash);
 
     if (res.status !== 'CONFIRMED') {
@@ -377,6 +461,8 @@ export async function reconcileBatchChain(batchId: string) {
       }
       await new Promise((r) => setTimeout(r, 2000));
       current = (await chainStateOf(batchId)) ?? -1;
+      // The unit belongs to whatever the chain now says, not to the earlier read.
+      scale = current === -1 ? GRAMS_PER_KG : null;
       nonce = await forwarderNonce(index);
       continue;
     }

@@ -77,13 +77,19 @@ export async function chainHealth() {
         .then((v) => ({ ok: v, value: v })).catch(() => null)
     : null;
   if (env.RELAYER_ADDRESS) {
-    const eth = Number(formatEther(await provider.getBalance(env.RELAYER_ADDRESS)));
-    out.relayer = { address: env.RELAYER_ADDRESS, eth, ok: eth >= env.RELAYER_LOW_BALANCE };
-    const [latest, pending] = await Promise.all([
-      provider.getTransactionCount(env.RELAYER_ADDRESS, 'latest'),
-      provider.getTransactionCount(env.RELAYER_ADDRESS, 'pending'),
-    ]);
-    out.relayer.stuck = pending - latest;
+    // Guarded like the reads above it: one rate-limited call here used to take
+    // the whole chain panel down with it.
+    try {
+      const eth = Number(formatEther(await provider.getBalance(env.RELAYER_ADDRESS)));
+      out.relayer = { address: env.RELAYER_ADDRESS, eth, ok: eth >= env.RELAYER_LOW_BALANCE };
+      const [latest, pending] = await Promise.all([
+        provider.getTransactionCount(env.RELAYER_ADDRESS, 'latest'),
+        provider.getTransactionCount(env.RELAYER_ADDRESS, 'pending'),
+      ]);
+      out.relayer.stuck = pending - latest;
+    } catch {
+      out.relayer = null;
+    }
   }
   return out;
 }
@@ -101,7 +107,16 @@ export async function roleReport(wallets) {
     for (const [name, id] of Object.entries(ids)) {
       held[name] = await roleManager.hasRole(id, w.address).catch(() => null);
     }
-    rows.push({ ...w, roles: held, ok: Object.values(held).every((v) => v === true) });
+    const values = Object.values(held);
+    rows.push({
+      ...w,
+      roles: held,
+      // null is "the node did not answer", which is not the same as "the role
+      // is not granted". Treating it as missing turned a rate-limited RPC into
+      // a critical alert saying operators had lost their permissions.
+      unknown: values.some((v) => v === null),
+      ok: !values.some((v) => v === false),
+    });
   }
   return rows;
 }
@@ -116,7 +131,9 @@ export async function roleReport(wallets) {
  */
 export async function diagnoseBatch(b) {
   const target = TARGET[b.stage] ?? 0;
-  const exists = await registry.isBatchExists(b.batchId).catch(() => false);
+  // Left to throw: a swallowed failure here reads as "not registered", and the
+  // simulation would then report BatchExists for a batch that is registered.
+  const exists = await registry.isBatchExists(b.batchId);
   const current = exists ? Number(await registry.getBatchState(b.batchId)) : -1;
   const out = {
     batchId: b.batchId, product: b.product, stage: b.stage, location: b.location,

@@ -26,7 +26,18 @@ const pool = dbUrlError
       ssl: sslFor(env.DATABASE_URL),
       max: 4,
     });
-pool?.on('connect', (c) => void c.query('SET default_transaction_read_only = on'));
+pool?.on('connect', (c) => {
+  // Unhandled here would terminate the process, which is a harsh end for a
+  // dashboard. If it fails the connection is unusable anyway and the query
+  // that follows reports it.
+  c.query('SET default_transaction_read_only = on').catch((err) => {
+    // The connection is destroyed rather than kept: a client that is not
+    // read-only would quietly undo the guarantee this file is built on, and a
+    // dashboard that stops working is better than one that could write.
+    console.error(`could not set the connection read-only, dropping it: ${err.message}`);
+    c.end().catch(() => {});
+  });
+});
 
 const q = async (text, params) => {
   // Fail with the reason the url is unusable, not with pg's "Invalid URL",
@@ -46,9 +57,14 @@ export const batchesBehind = () =>
       WHERE b."chainStatus" <> 'CONFIRMED'
       ORDER BY b."createdAt" ASC`);
 
-/** Every operator wallet, for the on-chain role check. */
+/**
+ * Wallets to check roles for. Admins are listed too, but flagged, because
+ * grantOperatorRoles only ever runs for operators: an admin with no roles is
+ * the expected state, and alerting on it was a permanent false critical.
+ */
 export const operatorWallets = () =>
-  q(`SELECT u.name, u.role, u.status, u.location, w.address, w.index
+  q(`SELECT u.name, u.role, u.status, u.location, w.address, w.index,
+            (u.role = 'OPERATOR') AS "needsRoles"
        FROM "User" u
        JOIN "Wallet" w ON w."userId" = u.id
       WHERE u.status <> 'INACTIVE'

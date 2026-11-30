@@ -7,7 +7,9 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
-    public details?: unknown
+    public details?: unknown,
+    /** Machine-readable reason, so a warning can be told from a refusal. */
+    public code?: string
   ) {
     super(message);
   }
@@ -85,7 +87,7 @@ async function request<T>(path: string, options: Options = {}): Promise<T> {
 
   const data = res.status === 204 ? null : await res.json().catch(() => null);
   if (!res.ok) {
-    throw new ApiError(res.status, data?.error ?? "Request failed", data?.details);
+    throw new ApiError(res.status, data?.error ?? "Request failed", data?.details, data?.code);
   }
   return data as T;
 }

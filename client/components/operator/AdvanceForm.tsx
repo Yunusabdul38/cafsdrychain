@@ -51,6 +51,10 @@ export default function AdvanceForm({
   const [error, setError] = useState<string | null>(null);
   const [alreadyDone, setAlreadyDone] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
+  /** Set when the dried weight is outside the normal range for this crop. */
+  const [weightWarning, setWeightWarning] = useState<string | null>(null);
+  /** The weight the warning was raised for, so editing it asks again. */
+  const [warnedWeight, setWarnedWeight] = useState<number | null>(null);
 
   // Drying must run an hour before it can be completed. The server enforces
   // it; this says so up front and counts down, rather than letting an
@@ -202,6 +206,12 @@ export default function AdvanceForm({
       return parts.length ? parts.join(" · ") : undefined;
     }
 
+    // Captured before the banner is cleared. It is cleared on every attempt so
+    // that correcting the weight drops it and the button stops offering to
+    // override, but this submit still has to carry the confirmation the
+    // operator just gave for this exact weight.
+    const confirming = weightWarning !== null && num("final") === warnedWeight;
+
     const payload = {
       // Optimistic lock: tell the server what stage we expect the batch to be in.
       // If another operator already advanced it, the server returns 409.
@@ -214,12 +224,17 @@ export default function AdvanceForm({
       quality: str("quality"),
       destination: str("destination"),
       notes: composeNote(),
+      // Set only after the operator has seen the unusual-weight warning and
+      // chosen to go ahead. Sent once, for this submit.
+      // Only carries over while the weight is the one that was warned about:
+      // typing a different number asks again rather than inheriting consent.
+      confirmWeight: confirming || undefined,
     };
     // Moisture is a percentage of the produce's weight, so anything outside
     // 0-100 is a mis-key. The browser's min/max stops most of it and the server
     // rejects the rest, but neither says so next to the field.
     if (payload.moisture !== undefined && (payload.moisture < 0 || payload.moisture > 100)) {
-      setFieldErrors({ moisture: ["Moisture is a percentage — enter a value between 0 and 100."] });
+      setFieldErrors({ moisture: ["Moisture is a percentage. Enter a value between 0 and 100."] });
       return;
     }
     if (
@@ -228,11 +243,17 @@ export default function AdvanceForm({
     ) {
       setFieldErrors({
         finalWeight: [
-          `Dried weight cannot exceed the ${batch.freshWeight} kg taken in — drying removes water.`,
+          `Dried weight cannot exceed the ${batch.freshWeight} kg taken in, because drying removes water.`,
         ],
       });
       return;
     }
+
+    // Dropped only when the weight itself changed, which is the one case where
+    // the banner is stale. Clearing it on every attempt spent the operator's
+    // override on rejections that had nothing to do with the weight, such as
+    // the drying-hour minimum, and made them confirm the same number twice.
+    if (!confirming) setWeightWarning(null);
 
     // Drop undefined keys so the API only receives provided fields.
     const clean = Object.fromEntries(
@@ -250,6 +271,11 @@ export default function AdvanceForm({
           setAlreadyDone(true);
           qc.invalidateQueries({ queryKey: ["batch", batch.id] });
           qc.invalidateQueries({ queryKey: ["batches"] });
+        } else if (err.code === "UNUSUAL_WEIGHT") {
+          // Not a refusal — the weight is outside what the crop normally dries
+          // to. Show it, and let the same button through on the next press.
+          setWeightWarning(err.message);
+          setWarnedWeight(num("final") ?? null);
         } else if (err.details && typeof err.details === "object") {
           setFieldErrors(err.details as Record<string, string[]>);
         } else {
@@ -283,6 +309,18 @@ export default function AdvanceForm({
             </div>
           )}
 
+          {weightWarning && (
+            <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900">
+              <p className="font-semibold">Check this weight</p>
+              <p className="mt-0.5">{weightWarning}</p>
+              <p className="mt-2 text-amber-800">
+                If the weight is right, press{" "}
+                <span className="font-semibold">Record anyway</span> to save it.
+                It will be saved with a note that you confirmed it.
+              </p>
+            </div>
+          )}
+
           {tooEarly && batch.dryingStart && (
             <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-relaxed text-amber-900">
               <span className="font-semibold">Too early to complete.</span> Drying
@@ -309,6 +347,8 @@ export default function AdvanceForm({
                   <Spinner className="h-5 w-5 animate-spin text-white" />
                   Saving & recording…
                 </span>
+              ) : weightWarning ? (
+                "Record anyway"
               ) : (
                 "Save & record"
               )}
